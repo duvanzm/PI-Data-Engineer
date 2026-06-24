@@ -1,0 +1,297 @@
+x-airflow-common: &airflow-common
+  image: local-platform-airflow:latest
+  build:
+    context: .
+    args:
+      EXTRA_REQUIREMENTS: ${EXTRA_REQUIREMENTS}
+  env_file:
+    - .env
+  volumes:
+    - airflow_logs:/opt/airflow/logs
+    - airflow_config:/opt/airflow/config
+    - airflow_plugins:/opt/airflow/plugins
+    - airflow_tmp:/opt/airflow/tmp
+    - ./pipelines:/opt/pipelines
+    - ./data:/opt/data:ro
+  user: "${AIRFLOW_UID:-50000}:0"
+  environment:
+    - PYTHONPATH=${PYTHONPATH}
+    - AIRFLOW_CONN_WAREHOUSE_POSTGRES=postgresql://${DATA_DB_USER:-postgres}:${DATA_DB_PASSWORD:-postgres}@${DATA_DB_HOST:-postgres-data}:${DATA_DB_PORT:-5432}/${DATA_DB_NAME:-warehouse}
+    - AIRFLOW_VAR_PRODUCT_CATALOG_MODE=${PRODUCT_CATALOG_MODE:-static}
+    - AIRFLOW_VAR_PRODUCT_API_URL=${PRODUCT_API_URL:-http://product-api:8000}
+    - AIRFLOW_VAR_PIPELINE_BATCH_LIMIT=${PIPELINE_BATCH_LIMIT:-0}
+  depends_on:
+    postgres-airflow:
+      condition: service_healthy
+    rabbitmq:
+      condition: service_healthy
+  networks:
+    - data-platform
+
+services:
+
+  # ---------------------------------------------------------
+  # Infraestructura local (Bases de Datos y Mensajería)
+  # ---------------------------------------------------------
+  
+  # 1. Postgres Metadata de Airflow
+  postgres-airflow:
+    image: postgres:15
+    container_name: dp_postgres_airflow
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_airflow_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER}"]
+      interval: 5s
+      retries: 5
+      start_period: 10s
+    restart: always
+    networks:
+      - data-platform
+
+  # 2. Postgres (Modelo Estrella / Data Warehouse local)
+  postgres-data:
+    image: postgres:15
+    container_name: dp_postgres_data
+    environment:
+      # Tip: Podés usar las mismas variables o definir unas nuevas en tu .env para este destino
+      POSTGRES_USER: ${DATA_DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DATA_DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${DATA_DB_NAME:-warehouse}
+    volumes:
+      - postgres_processed_data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432" # Mapeado al puerto 5433 en tu máquina para evitar conflictos con el de Airflow
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${DATA_DB_USER:-postgres}"]
+      interval: 5s
+      retries: 5
+      start_period: 10s
+    restart: always
+    networks:
+      - data-platform
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: dp_rabbitmq
+    hostname: rabbitmq
+    environment:
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    restart: always
+    networks:
+      - data-platform
+
+  product-api:
+    build:
+      context: ./product_api
+    container_name: dp_product_api
+    ports:
+      - "8000:8000"
+    restart: always
+    networks:
+      - data-platform
+
+  # ---------------------------------------------------------
+  # Airflow - nodo "master" (api-server, scheduler, dag-processor, triggerer)
+  # ---------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    container_name: dp_airflow_init
+    entrypoint: /bin/bash
+    user: "0:0"
+    command:
+      - -c
+      - |
+        mkdir -p /opt/airflow/{logs,dags,plugins,config}
+        chown -R "${AIRFLOW_UID}:0" /opt/airflow/
+        /entrypoint airflow db migrate
+        /entrypoint airflow users create \
+          --username "${_AIRFLOW_WWW_USER_USERNAME}" \
+          --password "${_AIRFLOW_WWW_USER_PASSWORD}" \
+          --firstname "${_AIRFLOW_WWW_USER_FIRSTNAME}" \
+          --lastname "${_AIRFLOW_WWW_USER_LASTNAME}" \
+          --role "${_AIRFLOW_WWW_USER_ROLE}" \
+          --email "${_AIRFLOW_WWW_USER_EMAIL}" || true
+
+  airflow-apiserver:
+    <<: *airflow-common
+    container_name: dp_airflow_apiserver
+    command: airflow api-server
+    ports:
+      - "8080:8080"
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: dp_airflow_scheduler
+    command: scheduler
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: dp_airflow_dag_processor
+    command: dag-processor
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-triggerer:
+    <<: *airflow-common
+    container_name: dp_airflow_triggerer
+    command: triggerer
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ---------------------------------------------------------
+  # Airflow - workers (ejecutan las tareas, vía Celery)
+  # ---------------------------------------------------------
+  airflow-worker-1:
+    <<: *airflow-common
+    container_name: dp_airflow_worker_1
+    hostname: ${WORKER1_NAME:-worker1}
+    command: airflow celery worker --autoscale 4,1 -H ${WORKER1_NAME:-worker1} -q ${WORKER1_QUEUES:-default}
+    healthcheck:
+      test: ["CMD-SHELL", "celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d \"celery@$${HOSTNAME}\" || celery --app airflow.executors.celery_executor.app inspect ping -d \"celery@$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    mem_limit: 1g
+    environment:
+      - PYTHONPATH=${PYTHONPATH}
+      - AIRFLOW_CONN_WAREHOUSE_POSTGRES=postgresql://${DATA_DB_USER:-postgres}:${DATA_DB_PASSWORD:-postgres}@${DATA_DB_HOST:-postgres-data}:${DATA_DB_PORT:-5432}/${DATA_DB_NAME:-warehouse}
+      - AIRFLOW_VAR_PRODUCT_CATALOG_MODE=${PRODUCT_CATALOG_MODE:-static}
+      - AIRFLOW_VAR_PRODUCT_API_URL=${PRODUCT_API_URL:-http://product-api:8000}
+      - AIRFLOW_VAR_PIPELINE_BATCH_LIMIT=${PIPELINE_BATCH_LIMIT:-0}
+      - DUMB_INIT_SETSID=0
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-worker-2:
+    <<: *airflow-common
+    container_name: dp_airflow_worker_2
+    hostname: ${WORKER2_NAME:-worker2}
+    command: airflow celery worker --autoscale 4,1 -H ${WORKER2_NAME:-worker2} -q ${WORKER2_QUEUES:-test1}
+    healthcheck:
+      test: ["CMD-SHELL", "celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d \"celery@$${HOSTNAME}\" || celery --app airflow.executors.celery_executor.app inspect ping -d \"celery@$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    mem_limit: 1g
+    environment:
+      - PYTHONPATH=${PYTHONPATH}
+      - AIRFLOW_CONN_WAREHOUSE_POSTGRES=postgresql://${DATA_DB_USER:-postgres}:${DATA_DB_PASSWORD:-postgres}@${DATA_DB_HOST:-postgres-data}:${DATA_DB_PORT:-5432}/${DATA_DB_NAME:-warehouse}
+      - AIRFLOW_VAR_PRODUCT_CATALOG_MODE=${PRODUCT_CATALOG_MODE:-static}
+      - AIRFLOW_VAR_PRODUCT_API_URL=${PRODUCT_API_URL:-http://product-api:8000}
+      - AIRFLOW_VAR_PIPELINE_BATCH_LIMIT=${PIPELINE_BATCH_LIMIT:-0}
+      - DUMB_INIT_SETSID=0
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-worker-3:
+    <<: *airflow-common
+    container_name: dp_airflow_worker_3
+    hostname: ${WORKER3_NAME:-worker3}
+    command: airflow celery worker --autoscale 4,1 -H ${WORKER3_NAME:-worker3} -q ${WORKER3_QUEUES:-reportes}
+    healthcheck:
+      test: ["CMD-SHELL", "celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d \"celery@$${HOSTNAME}\" || celery --app airflow.executors.celery_executor.app inspect ping -d \"celery@$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    mem_limit: 1g
+    environment:  
+      - PYTHONPATH=${PYTHONPATH}
+      - AIRFLOW_CONN_WAREHOUSE_POSTGRES=postgresql://${DATA_DB_USER:-postgres}:${DATA_DB_PASSWORD:-postgres}@${DATA_DB_HOST:-postgres-data}:${DATA_DB_PORT:-5432}/${DATA_DB_NAME:-warehouse}
+      - AIRFLOW_VAR_PRODUCT_CATALOG_MODE=${PRODUCT_CATALOG_MODE:-static}
+      - AIRFLOW_VAR_PRODUCT_API_URL=${PRODUCT_API_URL:-http://product-api:8000}
+      - AIRFLOW_VAR_PIPELINE_BATCH_LIMIT=${PIPELINE_BATCH_LIMIT:-0}
+      - DUMB_INIT_SETSID=0  
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully 
+
+  flower:
+    <<: *airflow-common
+    container_name: dp_flower
+    command: celery flower
+    ports:
+      - "5555:5555"
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  eda-report:
+    <<: *airflow-common
+    profiles:
+      - eda
+    command: python /opt/eda/eda_ydata_profile.py
+    volumes:
+      - airflow_logs:/opt/airflow/logs
+      - airflow_config:/opt/airflow/config
+      - airflow_plugins:/opt/airflow/plugins
+      - airflow_tmp:/opt/airflow/tmp
+      - ./pipelines:/opt/pipelines
+      - ./data:/opt/data:ro
+      - ./eda:/opt/eda
+    environment:
+      - PYTHONPATH=${PYTHONPATH}
+      - AIRFLOW_CONN_WAREHOUSE_POSTGRES=postgresql://${DATA_DB_USER:-postgres}:${DATA_DB_PASSWORD:-postgres}@${DATA_DB_HOST:-postgres-data}:${DATA_DB_PORT:-5432}/${DATA_DB_NAME:-warehouse}
+      - AIRFLOW_VAR_PRODUCT_CATALOG_MODE=${PRODUCT_CATALOG_MODE:-static}
+      - AIRFLOW_VAR_PRODUCT_API_URL=${PRODUCT_API_URL:-http://product-api:8000}
+      - AIRFLOW_VAR_PIPELINE_BATCH_LIMIT=${PIPELINE_BATCH_LIMIT:-0}
+      - EDA_DB_HOST=postgres-data
+      - EDA_DB_PORT=5432
+      - EDA_REPORT_PATH=/opt/eda/reports/raw_ydata_profile.html
+    depends_on:
+      postgres-data:
+        condition: service_healthy
+    restart: "no"
+
+
+volumes:
+  postgres_airflow_data: # Volumen para la metadata
+  postgres_processed_data: # Volumen para tus datos de negocio
+  rabbitmq_data:
+  airflow_logs:
+  airflow_config:
+  airflow_plugins:
+  airflow_tmp:
+
+networks:
+  data-platform:
+    driver: bridge
